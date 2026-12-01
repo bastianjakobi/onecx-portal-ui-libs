@@ -140,6 +140,37 @@ const publishLocation = (payload: CurrentLocationTopicPayload) => {
   })
 }
 
+const mockShellPublishedLocations: CurrentLocationTopicPayload[] = []
+/**
+ * Installs a history patch that behaves like the shell's (onecx-shell-ui `app.module.ts`): it reads
+ * `isRouterSync`, deletes it from the data before writing the entry, and publishes the URL unless the
+ * call was a sync or React Router's initial `replaceState`. Install it before rendering, unmount the routers before calling the returned restore.
+ */
+const installShellHistoryPatch = () => {
+  const nativePushState = window.history.pushState
+  const nativeReplaceState = window.history.replaceState
+  const patch =
+    (write: History['pushState']) =>
+    (data: Record<string, unknown> | null, unused: string, url?: string | URL | null) => {
+      const isRouterSync = data?.isRouterSync
+      if (data && 'isRouterSync' in data) delete data.isRouterSync
+      write.call(window.history, data, unused, url)
+      // The shell does not propagate React Router's initial replaceState (`idx: 0`, no URL).
+      const isReactRouterInitialization = data?.idx === 0 && url === undefined
+      if (!isRouterSync && !isReactRouterInitialization) {
+        const payload = { url: url?.toString(), isFirst: false }
+        mockShellPublishedLocations.push(payload)
+        mockLocationListeners.slice().forEach((listener) => listener(payload))
+      }
+    }
+  window.history.pushState = patch(nativePushState) as History['pushState']
+  window.history.replaceState = patch(nativeReplaceState) as History['replaceState']
+  return () => {
+    window.history.pushState = nativePushState
+    window.history.replaceState = nativeReplaceState
+  }
+}
+
 const deliverDeferredEchoes = () => {
   act(() => {
     mockDeferredEchoes.splice(0).forEach((payload) => {
@@ -152,6 +183,7 @@ describe('SyncedRouterProvider', () => {
   beforeEach(() => {
     mockLocationListeners.length = 0
     mockPublishedLocations.length = 0
+    mockShellPublishedLocations.length = 0
     mockSubscribeCalls = 0
     shouldPublishReject = false
     mockDeferEchoes = false
@@ -880,9 +912,7 @@ describe('SyncedRouterProvider', () => {
     await waitFor(() => expect(screen.getByText('Root page')).toBeTruthy())
     for (let i = 0; i < 3; i++) {
       publishLocation({ url: `${appBase}/subpage/record-${i + 2}`, isFirst: false })
-      await waitFor(() =>
-        expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-${i + 2}`)
-      )
+      await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-${i + 2}`))
     }
     mockPublishedLocations.length = 0
 
@@ -893,63 +923,50 @@ describe('SyncedRouterProvider', () => {
     )
   })
 
-  it('consumes the shell marker on the committed entry without publishing', async () => {
-    renderRouter()
+  it('does not publish a shell-driven navigation back although the shell patch deletes isRouterSync', async () => {
+    const restoreShellPatch = installShellHistoryPatch()
+    const { unmount } = renderRouter()
+    try {
+      await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
+      act(() => {
+        window.history.pushState({ navigationId: 2 }, '', `${appBase}/subpage/record-1`)
+      })
 
-    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
-    publishLocation({ url: `${appBase}/subpage/record-1`, isFirst: false })
-    expect(await screen.findByText('Subpage')).toBeTruthy()
-
-    expect(window.history.state?.isRouterSync).toBeUndefined()
-    expect(window.history.state?.key).toEqual(expect.any(String))
-    expect(mockPublishedLocations).toEqual([])
-  })
-
-  it('removes the shell marker from the committed entry without publishing and keeps the rest of its state', async () => {
-    window.history.replaceState({ usr: { a: 1 }, key: 'k1', idx: 3, isRouterSync: true }, '', appBase)
-
-    renderRouter()
-
-    await waitFor(() => expect(window.history.state).toEqual({ usr: { a: 1 }, key: 'k1', idx: 3 }))
-    expect(mockPublishedLocations).toEqual([])
-  })
-
-  it('removes the marker of a keyless entry that is committed as the default location', async () => {
-    window.history.replaceState({ isRouterSync: true }, '', appBase)
-
-    renderRouter()
-
-    await waitFor(() => expect(window.history.state?.isRouterSync).toBeUndefined())
-    expect(mockPublishedLocations).toEqual([])
-  })
-
-  it('keeps the marker of a newer history entry and still publishes the app navigation', async () => {
-    // Runs before the router's own layout effect (children first) and replaces the entry the router just committed.
-    const NewerEntryWriter = () => {
-      const { pathname } = useLocation()
-      useLayoutEffect(() => {
-        if (pathname.includes('/subpage/')) {
-          History.prototype.pushState.call(
-            window.history,
-            { usr: null, key: 'newer', idx: 99, isRouterSync: true },
-            '',
-            window.location.href
-          )
-        }
-      }, [pathname])
-      return null
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+      expect(window.history.state?.isRouterSync).toBeUndefined()
+      expect(mockShellPublishedLocations).toEqual([{ url: `${appBase}/subpage/record-1`, isFirst: false }])
+      expect(mockPublishedLocations).toEqual([])
+    } finally {
+      unmount()
+      restoreShellPatch()
     }
-    render(createElement(SyncedRouterProvider, null, createElement(RouterContent), createElement(NewerEntryWriter)))
-    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
+  })
 
-    fireEvent.click(screen.getByText('Navigate in React'))
-    expect(await screen.findByText('Subpage')).toBeTruthy()
+  it('publishes a later traversal to a shell-driven entry through the shell patch', async () => {
+    const restoreShellPatch = installShellHistoryPatch()
+    const { unmount } = renderRouter()
+    try {
+      await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
+      act(() => {
+        window.history.pushState({ navigationId: 2 }, '', `${appBase}/subpage/record-1`)
+      })
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+      fireEvent.click(screen.getByText('Navigate to root in React'))
+      expect(await screen.findByText('Root page')).toBeTruthy()
+      expect(mockPublishedLocations.map((location) => location.url)).toEqual([appBase])
 
-    expect(window.history.state?.key).toBe('newer')
-    expect(window.history.state?.isRouterSync).toBe(true)
-    expect(mockPublishedLocations.map((location) => location.url)).toEqual([
-      '/app/sample-app/subpage/record-1?tab=details#summary',
-    ])
+      act(() => window.history.back())
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+      await waitFor(() =>
+        expect(mockPublishedLocations.map((location) => location.url)).toEqual([
+          appBase,
+          '/app/sample-app/subpage/record-1',
+        ])
+      )
+    } finally {
+      unmount()
+      restoreShellPatch()
+    }
   })
 
   it('publishes traversal to a shell entry after the router remounted', async () => {

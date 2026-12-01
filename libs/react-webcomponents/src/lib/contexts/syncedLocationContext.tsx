@@ -43,6 +43,8 @@ const HISTORY_WRAPPER_MARKER = '__onecxRouterSyncWrapped'
 
 type HistoryWrapperState = {
   referenceCount: number
+  /** Keys of history entries written for a shell-driven navigation that have not been committed yet. */
+  syncEntryKeys: Set<string>
   originalPushState: History['pushState']
   originalReplaceState: History['replaceState']
   wrappedPushState: History['pushState']
@@ -94,6 +96,9 @@ const installHistorySyncMarker = (): (() => void) => {
     }
 
     const cleanUserState = Object.fromEntries(Object.entries(userState).filter(([key]) => key !== SHELL_SYNC_MARKER))
+    // Remember the entry in memory: the shell patch deletes `isRouterSync` before it writes the entry,
+    // so the flag cannot be read back from `history.state` at commit.
+    if (typeof historyData.key === 'string') wrapperState.syncEntryKeys.add(historyData.key)
     return {
       ...historyData,
       usr: cleanUserState,
@@ -105,6 +110,7 @@ const installHistorySyncMarker = (): (() => void) => {
   const originalReplaceState = history.replaceState
   const wrapperState: HistoryWrapperState = {
     referenceCount: 1,
+    syncEntryKeys: new Set(),
     originalPushState,
     originalReplaceState,
     wrappedPushState: originalPushState,
@@ -129,18 +135,15 @@ const installHistorySyncMarker = (): (() => void) => {
 }
 
 /**
- * Removes the shell marker from the history entry of the committed location. Only the entry whose key
- * matches `locationKey` is touched, so a newer entry is never modified. The native replaceState bypasses
- * the wrapper and the shell patch, so the rewrite is not published.
- * @returns true when the marker was removed.
+ * Consumes the record of a shell-driven history entry. Returns true once per entry, when the router commits
+ * the location the shell asked for; later traversals to the same entry are ordinary navigations.
+ * @param locationKey - key of the committed location.
+ * @returns true when the committed location was written for a shell-driven navigation.
  */
-const consumeShellSyncMarker = (locationKey: string): boolean => {
-  const historyState = window.history.state as Record<string, unknown> | null
-  if (historyState?.isRouterSync !== true || (historyState.key ?? 'default') !== locationKey) return false
-  const entryState = { ...historyState }
-  delete entryState.isRouterSync
-  History.prototype.replaceState.call(window.history, entryState, '', window.location.href)
-  return true
+const consumeShellSyncEntry = (locationKey: string): boolean => {
+  const wrapperState = (window.history as unknown as Record<string, unknown>)[HISTORY_WRAPPER_MARKER] as
+    HistoryWrapperState | undefined
+  return wrapperState?.syncEntryKeys.delete(locationKey) ?? false
 }
 
 /**
@@ -205,8 +208,8 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
   }, [currentLocation$])
 
   // Publish the app's own navigations so the shell can update the browser URL.
-  // A navigation requested by the shell is not published back: its history entry carries a marker that is
-  // consumed at commit. Published URLs are shell-relative, like the URLs the shell publishes.
+  // A navigation requested by the shell is not published back: the wrapper recorded its history entry when it
+  // was written, and that record is consumed at commit. Published URLs are shell-relative, like the URLs the shell publishes.
   // useLayoutEffect runs synchronously after DOM mutations so there is no
   // extra render between the URL change and the publish.
   useLayoutEffect(() => {
@@ -214,11 +217,9 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
     if (locationHook.pathname !== currentLocation.url) {
       setCurrentLocation({ url: locationHook.pathname, isFirst: false })
     }
-    // The shell-requested navigation marks the history entry it committed with isRouterSync.
-    // The marker is consumed only when window.history.state belongs to the committed location (matching key),
-    // so a newer entry is never touched. Consumption uses a native replaceState, which bypasses the wrapper
-    // and the shell patch, so nothing is published. The entry is then an ordinary app entry for later traversals.
-    if (consumeShellSyncMarker(locationHook.key)) {
+    // The commit of a shell-requested navigation is not published back. Its history entry was recorded by the
+    // wrapper when it was written; the record is consumed here, so later traversals to the entry are published.
+    if (consumeShellSyncEntry(locationHook.key)) {
       lastPublishedUrlRef.current = routerUrl
       return
     }
