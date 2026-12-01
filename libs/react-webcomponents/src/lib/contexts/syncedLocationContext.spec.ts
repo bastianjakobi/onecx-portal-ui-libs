@@ -332,7 +332,7 @@ describe('SyncedRouterProvider', () => {
     replaceStateSpy.mockRestore()
   })
 
-  it('does not leave shell-publish suppression stuck after URL normalization', async () => {
+  it('publishes an app navigation after following a shell URL that the browser normalizes', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
@@ -436,6 +436,37 @@ describe('SyncedRouterProvider', () => {
       expect(mockPublishedLocations).toEqual([])
     } finally {
       mockRawTopicPayloads = false
+      jest.useRealTimers()
+    }
+  })
+
+  it('reads window.location once for topic events delivered in the same task', () => {
+    jest.useFakeTimers()
+    try {
+      renderRouter()
+      act(() => {
+        window.history.pushState({}, '', `${appBase}/subpage/record-1`)
+        mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-1', isFirst: false })
+        mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-1', isFirst: false })
+        mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-1', isFirst: false })
+      })
+      expect(jest.getTimerCount()).toBe(1)
+
+      act(() => {
+        jest.advanceTimersByTime(0)
+      })
+      expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-1`)
+
+      act(() => {
+        window.history.pushState({}, '', `${appBase}/subpage/record-2`)
+        mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-2', isFirst: false })
+      })
+      expect(jest.getTimerCount()).toBe(1)
+      act(() => {
+        jest.advanceTimersByTime(0)
+      })
+      expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-2`)
+    } finally {
       jest.useRealTimers()
     }
   })
@@ -680,7 +711,7 @@ describe('SyncedRouterProvider', () => {
     replaceStateSpy.mockRestore()
   })
 
-  it('ignores the echo of the latest publish after many internal navigations', async () => {
+  it('ignores the echo of the latest of many quick internal navigations', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
@@ -721,7 +752,7 @@ describe('SyncedRouterProvider', () => {
     expect(await screen.findByText('Subpage')).toBeTruthy()
   })
 
-  it('keeps the original target when shell events arrive A -> B -> A before a render', async () => {
+  it('ends on A when shell events arrive A -> B -> A before a render', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
@@ -741,7 +772,7 @@ describe('SyncedRouterProvider', () => {
     expect(window.location.pathname).toBe(first)
   })
 
-  it('applies a shell target that commits before the next shell event', async () => {
+  it('follows a second shell navigation after the first one rendered', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
@@ -761,7 +792,7 @@ describe('SyncedRouterProvider', () => {
     expect(mockPublishedLocations).toEqual([])
   })
 
-  it('applies a shell event for a URL the router left earlier, independent of elapsed time', () => {
+  it('follows a shell navigation back to a URL the router published earlier', () => {
     jest.useFakeTimers()
     try {
       renderRouter()
@@ -825,7 +856,7 @@ describe('SyncedRouterProvider', () => {
     )
   })
 
-  it('does not publish a shell-driven navigation back although the shell patch deletes isRouterSync', async () => {
+  it('does not publish a followed shell navigation back through a shell-like history patch', async () => {
     const restoreShellPatch = installShellHistoryPatch()
     const { unmount } = renderRouter()
     try {
@@ -979,7 +1010,7 @@ describe('SyncedRouterProvider', () => {
     ])
   })
 
-  it('still applies shell events after own echoes were consumed', async () => {
+  it('follows shell navigations after its own echoes were delivered', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))

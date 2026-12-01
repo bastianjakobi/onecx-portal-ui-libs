@@ -145,6 +145,7 @@ export const SyncedRouterProvider: FC<{ children: ReactNode }> = ({ children }) 
 
   useEffect(() => {
     let active = true
+    let scheduled = false
     // The topic event is only a trigger. The shell publishes from its patched pushState/replaceState, so
     // window.location already holds the location to show and cannot be stale or an echo of an older publish:
     // when it equals the last URL this router was asked to show there is nothing to do.
@@ -165,11 +166,14 @@ export const SyncedRouterProvider: FC<{ children: ReactNode }> = ({ children }) 
     }
 
     const locationSubscription = currentLocation$.subscribe((location) => {
-      if (!location.url) {
+      if (!location.url || scheduled) {
         return
       }
       // Deferred by one task so the publisher has finished its history write before window.location is read.
+      // Events delivered before that task runs are coalesced: they would all read the same window.location.
+      scheduled = true
       setTimeout(() => {
+        scheduled = false
         if (active) followBrowserLocation()
       }, 0)
     })
