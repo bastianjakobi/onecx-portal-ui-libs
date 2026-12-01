@@ -1,14 +1,26 @@
 import {
   createContext,
   type FC,
+  type MutableRefObject,
   type PropsWithChildren,
   type ReactNode,
+  startTransition,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react'
-import { BrowserRouter, useLocation, useNavigate } from 'react-router'
+import {
+  createPath,
+  type Location,
+  NavigationType,
+  type Navigator,
+  Router,
+  type To,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import { CurrentLocationTopic, type CurrentLocationTopicPayload } from '@onecx/integration-interface'
 import { useTopic } from '@onecx/react-integration-interface'
 import { getLocation } from '@onecx/accelerator'
@@ -151,7 +163,7 @@ const consumeShellSyncEntry = (locationKey: string): boolean => {
  * @param children - nested content rendered with synced location context.
  * @returns Provider for synced location state.
  */
-const RouterSync: FC<PropsWithChildren> = ({ children }) => {
+const RouterSync: FC<PropsWithChildren<{ knownUrlRef: MutableRefObject<string> }>> = ({ children, knownUrlRef }) => {
   const locationHook = useLocation()
   const navigate = useNavigate()
   const routerUrl = toUrl(locationHook)
@@ -159,10 +171,6 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
     url: locationHook.pathname,
     isFirst: false,
   })
-  // Latest absolute URL this router has been asked to show. Updated synchronously when a shell
-  // navigation is requested, so a following shell event compares against it, not against
-  // React state that has not re-rendered yet.
-  const knownUrlRef = useRef(routerUrl)
   const navigateRef = useRef(navigate)
   const lastPublishedUrlRef = useRef(routerUrl)
   const currentLocation$ = useTopic(undefined, CurrentLocationTopic)
@@ -195,7 +203,7 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
       if (!location.url) {
         return
       }
-      // Deferred by one task so knownUrlRef already reflects our own commit when we publish ourselves.
+      // Deferred by one task so the shell has finished its history write before window.location is read.
       setTimeout(() => {
         if (active) syncWithBrowserLocation()
       }, 0)
@@ -213,7 +221,6 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
   // useLayoutEffect runs synchronously after DOM mutations so there is no
   // extra render between the URL change and the publish.
   useLayoutEffect(() => {
-    knownUrlRef.current = routerUrl
     if (locationHook.pathname !== currentLocation.url) {
       setCurrentLocation({ url: locationHook.pathname, isFirst: false })
     }
@@ -245,15 +252,96 @@ const RouterSync: FC<PropsWithChildren> = ({ children }) => {
   return <SyncedLocationContext.Provider value={currentLocation}>{children}</SyncedLocationContext.Provider>
 }
 
+type HistoryEntry = { usr?: unknown; key?: unknown; idx?: unknown }
+
+const readHistoryEntry = (): HistoryEntry | null => {
+  const state: unknown = window.history.state
+  return state && typeof state === 'object' ? (state as HistoryEntry) : null
+}
+
+/** Reads the browser location the same way React Router's browser history does (`usr` state, `key`). */
+const readBrowserLocation = (): Location => {
+  const entry = readHistoryEntry()
+  return {
+    pathname: window.location.pathname,
+    search: window.location.search,
+    hash: window.location.hash,
+    state: entry?.usr ?? null,
+    key: typeof entry?.key === 'string' ? entry.key : 'default',
+  }
+}
+
+const createKey = () => Math.random().toString(36).slice(2, 10)
+
+const createHref = (to: To) => (typeof to === 'string' ? to : createPath(to))
+
+const encodeLocation = (to: To) => {
+  const url = new URL(createHref(to).replace(/ $/, '%20'), window.location.href)
+  return { pathname: url.pathname, search: url.search, hash: url.hash }
+}
+
+type BrowserState = { action: NavigationType; location: Location }
+
 /**
- * Wraps children with BrowserRouter and synced location provider.
+ * Wraps children with a browser router and the synced location provider.
+ *
+ * The router is React Router's public `<Router>` with a navigator owned here instead of `BrowserRouter`.
+ * Owning the history writes lets the sync know the URL of the app's own navigation the moment it is written,
+ * before React commits it (navigations run in a transition and can wait for lazy routes). History entries use
+ * React Router's `{ usr, key, idx }` shape.
  * @param children - content to render inside the synced router.
  * @returns Router provider component.
  */
 export const SyncedRouterProvider: FC<{ children: ReactNode }> = ({ children }) => {
+  const [state, setState] = useState<BrowserState>(() => ({
+    action: NavigationType.Pop,
+    location: readBrowserLocation(),
+  }))
+  // Latest URL this router has been asked to show: the app's own navigations, back/forward and shell syncs.
+  // Updated synchronously when the browser location changes, never at commit, so a topic event compares
+  // against the newest request even while React has not rendered it yet.
+  const knownUrlRef = useRef(toUrl(window.location))
+
+  const navigator = useMemo<Navigator>(() => {
+    const write = (action: NavigationType.Push | NavigationType.Replace, to: To, usr: unknown) => {
+      const current = readHistoryEntry()
+      const index = typeof current?.idx === 'number' ? current.idx : 0
+      const entry = { usr: usr ?? null, key: createKey(), idx: action === NavigationType.Push ? index + 1 : index }
+      const href = createHref(to)
+      try {
+        if (action === NavigationType.Push) window.history.pushState(entry, '', href)
+        else window.history.replaceState(entry, '', href)
+      } catch (error) {
+        // Same fallback as React Router: a state that cannot be cloned is a programming error, any other
+        // failure (for example a browser limit on history calls) falls back to a document navigation.
+        if (error instanceof DOMException && error.name === 'DataCloneError') throw error
+        window.location[action === NavigationType.Push ? 'assign' : 'replace'](href)
+        return
+      }
+      knownUrlRef.current = toUrl(window.location)
+      startTransition(() => setState({ action, location: readBrowserLocation() }))
+    }
+    return {
+      createHref,
+      encodeLocation,
+      go: (delta) => window.history.go(delta),
+      push: (to, usr) => write(NavigationType.Push, to, usr),
+      replace: (to, usr) => write(NavigationType.Replace, to, usr),
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const onPopState = () => {
+      knownUrlRef.current = toUrl(window.location)
+      startTransition(() => setState({ action: NavigationType.Pop, location: readBrowserLocation() }))
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
   return (
-    <BrowserRouter>
-      <RouterSync>{children}</RouterSync>
-    </BrowserRouter>
+    <Router location={state.location} navigationType={state.action} navigator={navigator}>
+      <RouterSync knownUrlRef={knownUrlRef}>{children}</RouterSync>
+    </Router>
   )
 }

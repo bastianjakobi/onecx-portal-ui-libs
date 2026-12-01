@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { TextDecoder, TextEncoder } from 'node:util'
-import { createElement, Fragment, useContext, useLayoutEffect } from 'react'
+import { createElement, Fragment, Suspense, useContext } from 'react'
 import type { CurrentLocationTopicPayload } from '@onecx/integration-interface'
-import type { NavigateFunction, NavigateOptions, To } from 'react-router'
+import type { NavigateFunction, NavigateOptions, Navigator, To } from 'react-router'
 
 const loggerError = jest.fn()
 const loggerWarn = jest.fn()
@@ -14,7 +14,8 @@ const historyMethodsBeforeContextImport = {
   replaceState: window.history.replaceState,
 }
 
-const { Route, Routes, useLocation, useNavigate } = jest.requireActual<typeof import('react-router')>('react-router')
+const { Route, Routes, UNSAFE_NavigationContext, useLocation, useNavigate } =
+  jest.requireActual<typeof import('react-router')>('react-router')
 const { SyncedRouterProvider, SyncedLocationContext } =
   jest.requireActual<typeof import('./syncedLocationContext')>('./syncedLocationContext')
 
@@ -969,6 +970,68 @@ describe('SyncedRouterProvider', () => {
     }
   })
 
+  it('keeps an own navigation and its state when an echo arrives before a lazy route commits', async () => {
+    let releaseLazyPage = () => undefined as void
+    let lazyPageReady = false
+    const lazyPageLoaded = new Promise<void>((resolve) => {
+      releaseLazyPage = () => {
+        lazyPageReady = true
+        resolve()
+      }
+    })
+    const LazyPage = () => {
+      if (!lazyPageReady) throw lazyPageLoaded
+      return createElement('div', null, 'Lazy page')
+    }
+    const LazyContent = () => {
+      const location = useLocation()
+      const navigate = useNavigate()
+      return createElement(
+        Fragment,
+        null,
+        createElement('output', { 'data-testid': 'location' }, location.pathname),
+        createElement('output', { 'data-testid': 'location-state' }, JSON.stringify(location.state)),
+        createElement(
+          'button',
+          { onClick: () => navigate(`${appBase}/lazy`, { state: { from: 'list' } }) },
+          'Open lazy page'
+        ),
+        createElement(
+          Suspense,
+          { fallback: 'Loading' },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: appBase, element: createElement('div', null, 'Root page') }),
+            createElement(Route, { path: `${appBase}/lazy`, element: createElement(LazyPage) })
+          )
+        )
+      )
+    }
+    const restoreShellPatch = installShellHistoryPatch()
+    const { unmount } = render(createElement(SyncedRouterProvider, null, createElement(LazyContent)))
+    try {
+      await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
+      const replaceStateSpy = jest.spyOn(window.history, 'replaceState')
+
+      // The shell patch publishes the push synchronously; the transition stays pending on the lazy route.
+      fireEvent.click(screen.getByText('Open lazy page'))
+      await act(() => new Promise((resolve) => setTimeout(resolve, 10)))
+      expect(window.location.pathname).toBe(`${appBase}/lazy`)
+      expect(screen.getByText('Root page')).toBeTruthy()
+
+      await act(async () => releaseLazyPage())
+      expect(await screen.findByText('Lazy page')).toBeTruthy()
+      expect(screen.getByTestId('location-state').textContent).toBe(JSON.stringify({ from: 'list' }))
+      expect(replaceStateSpy).not.toHaveBeenCalled()
+      expect(mockShellPublishedLocations.map((location) => location.url)).toEqual([`${appBase}/lazy`])
+      replaceStateSpy.mockRestore()
+    } finally {
+      unmount()
+      restoreShellPatch()
+    }
+  })
+
   it('publishes traversal to a shell entry after the router remounted', async () => {
     const first = renderRouter()
 
@@ -1030,5 +1093,92 @@ describe('SyncedRouterProvider', () => {
     publishLocation({ url: `${appBase}/subpage/record-1?tab=details#summary`, isFirst: false })
     expect(await screen.findByText('Subpage')).toBeTruthy()
     expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-1?tab=details#summary`)
+  })
+  describe('navigator', () => {
+    const renderWithNavigator = () => {
+      let navigator: Navigator | undefined
+      const NavigatorReader = () => {
+        navigator = useContext(UNSAFE_NavigationContext).navigator
+        return null
+      }
+      const view = render(
+        createElement(SyncedRouterProvider, null, createElement(RouterContent), createElement(NavigatorReader))
+      )
+      if (!navigator) throw new Error('navigator not rendered')
+      return { ...view, navigator }
+    }
+
+    it('writes React Router shaped history entries with an increasing index', async () => {
+      window.history.replaceState({ navigationId: 1 }, '', appBase)
+      const { navigator } = renderWithNavigator()
+
+      act(() => navigator.push(`${appBase}/subpage/record-1`, { from: 'list' }))
+      expect(window.history.state).toEqual({ usr: { from: 'list' }, key: expect.any(String), idx: 1 })
+      act(() => navigator.replace({ pathname: `${appBase}/subpage/record-2`, search: '?a=1' }))
+      expect(window.history.state).toEqual({ usr: null, key: expect.any(String), idx: 1 })
+
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+      expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-2?a=1`)
+    })
+
+    it('creates and encodes hrefs like the browser router', () => {
+      const { navigator } = renderWithNavigator()
+
+      expect(navigator.createHref({ pathname: '/a b', search: '?q=1', hash: '#h' })).toBe('/a b?q=1#h')
+      expect(navigator.encodeLocation?.('/a b?q=1#h')).toEqual({ pathname: '/a%20b', search: '?q=1', hash: '#h' })
+      expect(navigator.encodeLocation?.('/trailing ')).toEqual({ pathname: '/trailing%20', search: '', hash: '' })
+    })
+
+    it('moves through the browser history with go', async () => {
+      const { navigator } = renderWithNavigator()
+      act(() => navigator.push(`${appBase}/subpage/record-1`))
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+
+      act(() => navigator.go(-1))
+      expect(await screen.findByText('Root page')).toBeTruthy()
+    })
+
+    it('rethrows a history state that cannot be cloned', () => {
+      const { navigator } = renderWithNavigator()
+      const pushStateSpy = jest.spyOn(window.history, 'pushState').mockImplementation(() => {
+        throw new DOMException('cannot clone', 'DataCloneError')
+      })
+      try {
+        expect(() => navigator.push(`${appBase}/subpage/record-1`, { fn: () => undefined })).toThrow('cannot clone')
+      } finally {
+        pushStateSpy.mockRestore()
+      }
+    })
+
+    it.each(['pushState', 'replaceState'] as const)(
+      'falls back to a document navigation when the browser rejects %s',
+      (method) => {
+        const { navigator } = renderWithNavigator()
+        const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+        const historySpy = jest.spyOn(window.history, method).mockImplementation(() => {
+          throw new DOMException('too many calls', 'SecurityError')
+        })
+        try {
+          const target = `${appBase}/subpage/record-1`
+          expect(() =>
+            act(() => (method === 'pushState' ? navigator.push(target) : navigator.replace(target)))
+          ).not.toThrow()
+          expect(screen.getByTestId('location').textContent).toBe(appBase)
+          expect(mockPublishedLocations).toEqual([])
+        } finally {
+          historySpy.mockRestore()
+          consoleError.mockRestore()
+        }
+      }
+    )
+
+    it('starts from a history entry without state', async () => {
+      window.history.replaceState(null, '', appBase)
+      const { navigator } = renderWithNavigator()
+
+      act(() => navigator.push(`${appBase}/subpage/record-1`))
+      expect(window.history.state).toEqual({ usr: null, key: expect.any(String), idx: 1 })
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+    })
   })
 })
