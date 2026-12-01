@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { TextDecoder, TextEncoder } from 'node:util'
 import { createElement, Fragment, Suspense, useContext } from 'react'
 import type { CurrentLocationTopicPayload } from '@onecx/integration-interface'
-import type { NavigateFunction, NavigateOptions, Navigator, To } from 'react-router'
+import type { Navigator } from 'react-router'
 
 const loggerError = jest.fn()
 const loggerWarn = jest.fn()
@@ -78,23 +78,7 @@ jest.mock('@onecx/react-integration-interface', () => ({
   },
 }))
 
-let mockNavigateRedirectTo: string | null = null
 let mockRawTopicPayloads = false
-let mockNavigateDisabled = false
-
-jest.mock('react-router', () => {
-  const actual = jest.requireActual<typeof import('react-router')>('react-router')
-  return {
-    ...actual,
-    useNavigate: (): NavigateFunction => {
-      const navigate = actual.useNavigate()
-      const mockedNavigate = (to: To, options?: NavigateOptions) => {
-        if (!mockNavigateDisabled) navigate(mockNavigateRedirectTo ?? to, options)
-      }
-      return mockedNavigate as unknown as NavigateFunction
-    },
-  }
-})
 
 jest.mock('../utils/logger.utils', () => ({
   createLogger: () => ({ error: loggerError, warn: loggerWarn }),
@@ -114,6 +98,11 @@ const RouterContent = () => {
       'Navigate in React'
     ),
     createElement('button', { onClick: () => navigate(appBase) }, 'Navigate to root in React'),
+    createElement(
+      'button',
+      { onClick: () => navigate(`${appBase}/subpage/record-1`, { state: { from: 'list' } }) },
+      'Navigate with state in React'
+    ),
     createElement('button', { onClick: () => navigate('/elsewhere/page') }, 'Navigate outside in React'),
     createElement(
       Routes,
@@ -205,6 +194,68 @@ describe('SyncedRouterProvider', () => {
     expect(window.history.replaceState).toBe(historyMethodsBeforeContextImport.replaceState)
   })
 
+  it('does not patch global history while mounted', () => {
+    const { unmount } = renderRouter()
+
+    expect(window.history.pushState).toBe(historyMethodsBeforeContextImport.pushState)
+    expect(window.history.replaceState).toBe(historyMethodsBeforeContextImport.replaceState)
+    unmount()
+  })
+
+  it('follows a shell navigation without writing a history entry', async () => {
+    renderRouter()
+    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
+    window.history.pushState({ navigationId: 2 }, '', `${appBase}/subpage/record-1`)
+    const pushStateSpy = jest.spyOn(window.history, 'pushState')
+    const replaceStateSpy = jest.spyOn(window.history, 'replaceState')
+
+    act(() => {
+      mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-1', isFirst: false })
+    })
+
+    expect(await screen.findByText('Subpage')).toBeTruthy()
+    expect(window.history.state).toEqual({ navigationId: 2 })
+    expect(pushStateSpy).not.toHaveBeenCalled()
+    expect(replaceStateSpy).not.toHaveBeenCalled()
+    expect(mockPublishedLocations).toEqual([])
+    pushStateSpy.mockRestore()
+    replaceStateSpy.mockRestore()
+  })
+
+  it('keeps the history entry of another synced router on the same page', async () => {
+    const Widget = () => {
+      const location = useLocation()
+      return createElement('output', { 'data-testid': 'widget-location' }, location.pathname)
+    }
+    const restoreShellPatch = installShellHistoryPatch()
+    const { unmount } = render(
+      createElement(
+        Fragment,
+        null,
+        createElement(SyncedRouterProvider, null, createElement(RouterContent)),
+        createElement(SyncedRouterProvider, null, createElement(Widget))
+      )
+    )
+    try {
+      await waitFor(() => expect(mockLocationListeners).toHaveLength(2))
+      const replaceStateSpy = jest.spyOn(window.history, 'replaceState')
+
+      fireEvent.click(screen.getByText('Navigate with state in React'))
+      expect(await screen.findByText('Subpage')).toBeTruthy()
+      const appEntry = window.history.state
+      await waitFor(() => expect(screen.getByTestId('widget-location').textContent).toBe(`${appBase}/subpage/record-1`))
+
+      expect(appEntry).toEqual({ usr: { from: 'list' }, key: expect.any(String), idx: 1 })
+      expect(window.history.state).toBe(appEntry)
+      expect(replaceStateSpy).not.toHaveBeenCalled()
+      expect(mockPublishedLocations.map((location) => location.url)).toEqual(['/app/sample-app/subpage/record-1'])
+      replaceStateSpy.mockRestore()
+    } finally {
+      unmount()
+      restoreShellPatch()
+    }
+  })
+
   it('updates the React route when the shell navigates to a subpage', async () => {
     renderRouter()
 
@@ -231,7 +282,7 @@ describe('SyncedRouterProvider', () => {
     expect(screen.getByTestId('location').textContent).toBe(appBase)
   })
 
-  it('does not navigate twice for duplicate shell events while a route is pending', async () => {
+  it('follows duplicate shell events once without writing history', async () => {
     renderRouter()
 
     await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
@@ -245,7 +296,7 @@ describe('SyncedRouterProvider', () => {
     })
 
     expect(await screen.findByText('Subpage')).toBeTruthy()
-    expect(replaceStateSpy).toHaveBeenCalledTimes(1)
+    expect(replaceStateSpy).not.toHaveBeenCalled()
     replaceStateSpy.mockRestore()
   })
 
@@ -278,20 +329,6 @@ describe('SyncedRouterProvider', () => {
 
     expect(screen.getByTestId('location').textContent).toBe(appBase)
     expect(replaceStateSpy).not.toHaveBeenCalled()
-    replaceStateSpy.mockRestore()
-  })
-
-  it('marks topic-driven navigation as isRouterSync to suppress shell echo', async () => {
-    const replaceStateSpy = jest.spyOn(window.history, 'replaceState')
-    const { unmount } = renderRouter()
-
-    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
-    publishLocation({ url: `${appBase}/subpage/record-1`, isFirst: false })
-
-    expect(await screen.findByText('Subpage')).toBeTruthy()
-    expect(replaceStateSpy.mock.calls.some(([state]) => state?.isRouterSync === true)).toBe(true)
-    unmount()
-    expect(window.history.replaceState).toBe(replaceStateSpy)
     replaceStateSpy.mockRestore()
   })
 
@@ -531,29 +568,6 @@ describe('SyncedRouterProvider', () => {
     unmount()
   })
 
-  it('installs and restores the history wrapper with the mounted providers', () => {
-    const pushStateBeforeMount = window.history.pushState
-    const replaceStateBeforeMount = window.history.replaceState
-    const first = renderRouter()
-
-    expect(window.history.pushState).not.toBe(pushStateBeforeMount)
-    expect(window.history.replaceState).not.toBe(replaceStateBeforeMount)
-
-    const wrappedPushState = window.history.pushState
-    const wrappedReplaceState = window.history.replaceState
-    const second = renderRouter()
-    expect(window.history.pushState).toBe(wrappedPushState)
-    expect(window.history.replaceState).toBe(wrappedReplaceState)
-
-    first.unmount()
-    expect(window.history.pushState).toBe(wrappedPushState)
-    expect(window.history.replaceState).toBe(wrappedReplaceState)
-
-    second.unmount()
-    expect(window.history.pushState).toBe(pushStateBeforeMount)
-    expect(window.history.replaceState).toBe(replaceStateBeforeMount)
-  })
-
   it('updates SyncedLocationContext after shell-driven navigation', async () => {
     renderRouterWithSyncedReader()
 
@@ -562,63 +576,6 @@ describe('SyncedRouterProvider', () => {
 
     expect(await screen.findByText('Subpage')).toBeTruthy()
     expect(screen.getByTestId('synced-url').textContent).toBe(`${appBase}/subpage/record-1`)
-  })
-
-  it('does not overwrite an unrelated history patch during release and reuses the wrapper on remount', () => {
-    const markerKey = '__onecxRouterSyncWrapped'
-    const historyRecord = window.history as unknown as Record<string, unknown>
-    const { unmount } = renderRouter()
-    const marker = historyRecord[markerKey]
-
-    const wrappedPushState = window.history.pushState
-    const wrappedReplaceState = window.history.replaceState
-    const foreignPushState = jest.fn(function (this: History, ...args: Parameters<History['pushState']>) {
-      return wrappedPushState.apply(this, args)
-    })
-    const foreignReplaceState = jest.fn(function (this: History, ...args: Parameters<History['replaceState']>) {
-      return wrappedReplaceState.apply(this, args)
-    })
-    window.history.pushState = foreignPushState as unknown as History['pushState']
-    window.history.replaceState = foreignReplaceState as unknown as History['replaceState']
-
-    unmount()
-
-    expect(window.history.pushState).toBe(foreignPushState)
-    expect(window.history.replaceState).toBe(foreignReplaceState)
-    window.history.pushState({ usr: { __onecxShellSync: true } }, '', appBase)
-    expect(window.history.state).toEqual({ usr: { __onecxShellSync: true } })
-
-    const second = renderRouter()
-    expect(window.history.pushState).toBe(foreignPushState)
-    expect(window.history.replaceState).toBe(foreignReplaceState)
-    expect(historyRecord[markerKey]).toBe(marker)
-    second.unmount()
-
-    window.history.pushState = historyMethodsBeforeContextImport.pushState
-    window.history.replaceState = historyMethodsBeforeContextImport.replaceState
-    delete historyRecord[markerKey]
-  })
-
-  it('restores only the history method that is still wrapped when the other one is patched', () => {
-    const historyRecord = window.history as unknown as Record<string, unknown>
-    const { unmount } = renderRouter()
-    const wrappedReplaceState = window.history.replaceState
-    const foreignPushState = jest.fn()
-    window.history.pushState = foreignPushState as unknown as History['pushState']
-
-    unmount()
-
-    expect(window.history.pushState).toBe(foreignPushState)
-    expect(window.history.replaceState).toBe(historyMethodsBeforeContextImport.replaceState)
-    expect(wrappedReplaceState).not.toBe(historyMethodsBeforeContextImport.replaceState)
-
-    const second = renderRouter()
-    expect(window.history.pushState).toBe(foreignPushState)
-    expect(window.history.replaceState).toBe(wrappedReplaceState)
-    second.unmount()
-
-    window.history.pushState = historyMethodsBeforeContextImport.pushState
-    delete historyRecord['__onecxRouterSyncWrapped']
   })
 
   it('keeps an internal React route when the topic replays its last value on re-subscription', async () => {
@@ -764,21 +721,6 @@ describe('SyncedRouterProvider', () => {
     expect(await screen.findByText('Subpage')).toBeTruthy()
   })
 
-  it('releases the pending-navigation guard when the navigation commits without changing the URL', async () => {
-    renderRouter()
-
-    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
-    mockNavigateRedirectTo = appBase
-    publishLocation({ url: `${appBase}/subpage/record-1`, isFirst: false })
-    expect(screen.getByTestId('location').textContent).toBe(appBase)
-    mockNavigateRedirectTo = null
-
-    publishLocation({ url: `${appBase}/subpage/record-2`, isFirst: false })
-
-    expect(await screen.findByText('Subpage')).toBeTruthy()
-    expect(screen.getByTestId('location').textContent).toBe(`${appBase}/subpage/record-2`)
-  })
-
   it('keeps the original target when shell events arrive A -> B -> A before a render', async () => {
     renderRouter()
 
@@ -817,47 +759,6 @@ describe('SyncedRouterProvider', () => {
 
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(second))
     expect(mockPublishedLocations).toEqual([])
-  })
-
-  it('publishes an app navigation to the URL of a shell navigation that never committed', async () => {
-    renderRouter()
-
-    await waitFor(() => expect(mockLocationListeners).toHaveLength(1))
-    const target = `${appBase}/subpage/record-1?tab=details#summary`
-    mockNavigateDisabled = true
-    act(() => {
-      window.history.pushState({}, '', target)
-      mockLocationListeners[0]({ url: 'app/sample-app/subpage/record-1?tab=details#summary', isFirst: false })
-    })
-    expect(screen.getByTestId('location').textContent).toBe(appBase)
-    mockNavigateDisabled = false
-
-    fireEvent.click(screen.getByText('Navigate in React'))
-
-    await waitFor(() =>
-      expect(mockPublishedLocations).toContainEqual({
-        url: '/app/sample-app/subpage/record-1?tab=details#summary',
-        isFirst: false,
-      })
-    )
-  })
-
-  it('re-wraps a history method that was restored while the other one is still patched', () => {
-    const historyRecord = window.history as unknown as Record<string, unknown>
-    const { unmount } = renderRouter()
-    const foreignReplaceState = jest.fn()
-    window.history.replaceState = foreignReplaceState as unknown as History['replaceState']
-
-    unmount()
-    expect(window.history.pushState).toBe(historyMethodsBeforeContextImport.pushState)
-
-    const second = renderRouter()
-    expect(window.history.pushState).not.toBe(historyMethodsBeforeContextImport.pushState)
-    expect(window.history.replaceState).toBe(foreignReplaceState)
-    second.unmount()
-
-    window.history.replaceState = historyMethodsBeforeContextImport.replaceState
-    delete historyRecord['__onecxRouterSyncWrapped']
   })
 
   it('applies a shell event for a URL the router left earlier, independent of elapsed time', () => {
