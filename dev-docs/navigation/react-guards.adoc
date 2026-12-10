@@ -15,9 +15,29 @@ Unit 4 fixes the *protocol*: a navigation carries a `GuardsNavigationState`, a `
 
 == How it works
 
-The React implementation is a set of plain classes plus hooks; there is no `WebcomponentConnector` analogue in the React libs. The app composes the pieces itself: it creates a gatherer tied to its own `navigate` function, then builds wrapped guard helpers from its current route matches, and runs the activation / deactivation checks in response to location changes.
+There are two React guard APIs. *Apps built with `withApp` / `withRemote` use the hook-based guards of the `GuardsConnector`* (next section): they work under `SyncedRouterProvider`, run before the shared URL moves, and take part in the cross-app protocol automatically, like Angular's `WebcomponentConnector`. The handle-based API described after it (`wrapGuards`, `useGuardCheck`, `useGuardsGatherer`, ...) reads the guards with React Router's `useMatches()`, which only works under a *data router*; it throws under `SyncedRouterProvider` and remains for apps that bring their own data router.
 
-=== Collecting the route guards (`wrapGuards`)
+=== Guards in `withApp` / `withRemote` apps (`GuardsConnector`)
+
+link:{libs}/react-utils/src/lib/guards/connector/guards-connector.tsx[`GuardsConnector`] is rendered by `withBaseProviders` directly inside link:{libs}/react-webcomponents/src/lib/contexts/syncedLocationContext.tsx[`SyncedRouterProvider`] (`withApp` passes `entrypoint: 'app'`, `withRemote` `entrypoint: 'remote'`). Components register guards with two hooks from link:{libs}/react-utils/src/lib/guards/connector/use-synced-guards.ts[`use-synced-guards.ts`]:
+
+* `useCanDeactivate(guard)`: active while the component is mounted. The guard receives `{ location, nextLocation, mode }` (for example to protect unsaved changes).
+* `useCanActivate(path | path[], guard)`: runs when the target pathname matches one of the patterns (React Router `matchPath`, `end: true`; `:id` params and `/*` splats work). Patterns are absolute paths; build them from `useSyncedNavigation().appBasePath`. The guard receives `{ location, params, mode }`.
+
+A guard that returns or resolves `false` refuses; a guard that throws or rejects counts as allow. The connector connects them in every mode, through the router's navigation API (`useSyncedNavigation`: `registerNavigationGuard`, `subscribeLocationChanges`):
+
+[cols="1,3", options="header"]
+|===
+|Mode |What happens
+|`NAVIGATION_REQUESTED` |An own navigation (`navigate()`, `<Link>`) is held before it writes history. The connector asks every other app via the `GuardGatherer` (`{ url }` deployment-relative, normalised like Angular), then runs the local canDeactivate guards and the canActivate guards matching the target. Any `false` cancels: the URL never moves. A newer navigation, a back/forward or a Shell follow drops the pending one.
+|`GUARD_CHECK` |Another app asks about a URL. The connector runs the canDeactivate guards (current location -> requested URL) and the matching canActivate guards and answers with the result. *No navigation of any kind*: nothing is written to history.
+|`ROUTER_SYNC` |The router follows the Shell. The guards run (canDeactivate from -> to, canActivate for the target) but cannot veto: the shared URL has already moved.
+|`INITIAL_ROUTER_SYNC` |For the Current App (`entrypoint: 'app'`), once on mount: the canActivate guards of the initial location run; if they refuse, the connector publishes `revertNavigation` and the Shell calls `history.back()`. Rendering is not blocked meanwhile.
+|===
+
+The Current App's router renders only after the first `currentMfe` is known, so `appBasePath` and the initial location are final when the guards register.
+
+=== Handle-based guards for data routers: collecting the route guards (`wrapGuards`)
 
 link:{libs}/react-utils/src/lib/guards/utils/wrap-guards.utils.ts[`wrapGuards`] does not mutate route config the way the Angular version does. Instead it *collects* the guards that are already declared on the matched routes and returns them as ready-to-run helpers. It takes `options` (`matches`, `location`, and optionally `guardsNavigationState`, `guardsGatherer`, `guardsNavigationStateController`) and:
 
@@ -76,7 +96,7 @@ The Shell participates at one point only: it *responds* to the `revertNavigation
 This Unit is the React-specific half; Unit 5 covers the Angular plumbing. The real differences, each fixed here:
 
 * *Where guards live.* Angular reads `Route` guards (`canActivate` / `canDeactivate` / `canActivateChild`) and replaces them with a wrapper. React reads route `handle` guards (`canMatch` / `canActivate` / `canActivateChild` / `canDeactivate`) and returns them as callable helpers: there is an extra `canMatch` stage and no route mutation.
-* *No connector.* Angular's `WebcomponentConnector` subscribes to `RoutesRecognized` / `GuardsCheckStart` / `GuardsCheckEnd` and drives wrap / gather / finalise automatically. React has no such connector; the app composes the four hooks and calls `gather` itself.
+* *Connector.* Angular's `WebcomponentConnector` subscribes to `RoutesRecognized` / `GuardsCheckStart` / `GuardsCheckEnd` and drives wrap / gather / finalise automatically. For `withApp` / `withRemote` apps the `GuardsConnector` does the same through the router's navigation API, with hook-registered guards instead of route guards. The handle-based data-router API has no connector: the app composes the four hooks and calls `gather` itself.
 * *`guardCheckKey`.* React adds a `GUARD_CHECK_KEY` state flag. Each fake navigation is given a fresh key from an incrementing counter (`getNextGuardCheckKey`), so a guard check on the *same* URL is still re-processed rather than deduplicated: Angular relies on `onSameUrlNavigation: 'reload'` for the same-URL case instead.
 * *Injection vs plain classes.* The Angular gatherer is `@Injectable({ providedIn: 'root' })` and injects `Router` / `Injector`. The React gatherer and wrappers are plain classes passed their `NavigateFunction` and (optionally) a controller.
 * *Result type.* The Angular `GuardResult` can be `UrlTree` / `RedirectCommand`, so the Angular activate wrapper keeps redirects with `combineToActivateGuardResult`. The React `GuardResult` is `boolean`, so every mode uses `combineToBoolean`.
@@ -93,6 +113,11 @@ The protocol, the four modes, the Gatherer round trip and the `revertNavigation`
 * *Guards run in a fixed order.* `useGuardCheck` runs `canMatch` → `canActivateChild` → `canActivate` in sequence, short-circuiting on the first `false`. A `canMatch` veto therefore suppresses the later stages.
 * *The gatherer throws when not active.* `gather` / `resolveRoute` / `executeGuardsCallback` throw `Guards gatherer is not active` if called before `activate()` (or after `deactivate()`); `useGuardsGatherer` manages that lifecycle.
 
+* *Back/forward is not guarded* by the `GuardsConnector`: a popstate has already moved the URL and cannot be cancelled without a second history move. Angular runs guards on popstate.
+* *`useGuardsGatherer` stays inactive inside a `GuardsConnector`* and logs a warning: the connector already answers guard checks, and a second answer would come from a fake navigation. Use `useCanDeactivate` / `useCanActivate` there.
+* *The hooks throw outside a `GuardsConnector`.* Components that call `useCanDeactivate` / `useCanActivate` must sit below `withApp` / `withRemote` (or a hand-placed `GuardsConnector`).
+* *A Gatherer participant must never reject.* The accelerator `Gatherer` waits for every answer; the `GuardsConnector` always answers (an unresolvable URL counts as allow), but any other participant must too.
+
 == Debugging
 
 * *Enable the guard logs with the `debug` package.* The React guard code logs through the `debug` namespace `@onecx/react-utils:guards` (built by `createLoggerFactory`). In the DevTools console set `localStorage.debug = '@onecx/react-utils:guards*'` and reload to see the mode and each guard-check callback as it runs.
@@ -102,7 +127,7 @@ The protocol, the four modes, the Gatherer round trip and the `revertNavigation`
 == Known issues
 
 * *The documented guard debug switch is inert.* The old `dev-docs/guards/` debug page (now removed) told readers to set `window['@onecx/angular-utils'].guards ??= { debug: true }` to enable guard debug logs. In the current code that flag is never read: the guard loggers are created with `createLoggerFactory` (namespaces `@onecx/angular-utils:guards` and `@onecx/react-utils:guards`) and are controlled by the `debug` package (i.e. `localStorage.debug`), not by that `window` property (link:{libs}/angular-utils/guards/src/utils/logger.utils.ts[`angular logger.utils.ts`], link:{libs}/react-utils/src/lib/guards/utils/logger.utils.ts[`react logger.utils.ts`], link:{libs}/accelerator/src/lib/utils/create-logger.utils.ts[`createLoggerFactory`]). The `window['@onecx/angular-utils'].guards` object is still created as an empty placeholder (link:{libs}/angular-utils/guards/src/declarations.ts[`declarations.ts`]), so the documented command appears to run but has no effect. Documented here as the actual behaviour; enabling guard logs via the switch is a follow-up (PR).
-* *`GUARD_CHECK` is not a non-committing flow yet.* The current `replace: true` navigation updates the active router location and replaces the current history entry, but it still relies on the consumer to decide how to handle the verdict and any route recovery. A genuinely non-committing guard-check flow is a follow-up implementation task.
+* *The data-router `GUARD_CHECK` still commits.* The handle-based `GuardsGatherer` answers with a `replace: true` fake navigation that changes the active location. Apps under `SyncedRouterProvider` use the `GuardsConnector`, which answers without navigating.
 
 == Related Units
 
@@ -115,6 +140,10 @@ The protocol, the four modes, the Gatherer round trip and the `revertNavigation`
 == Sources
 
 Code::
+* link:{libs}/react-utils/src/lib/guards/connector/guards-connector.tsx[`GuardsConnector`]
+* link:{libs}/react-utils/src/lib/guards/connector/use-synced-guards.ts[`useCanDeactivate`, `useCanActivate`]
+* link:{libs}/react-utils/src/lib/guards/connector/guards-registry.ts[`GuardsRegistry`, guard context types]
+* link:{libs}/react-webcomponents/src/lib/contexts/syncedNavigation.ts[`useSyncedNavigation`, `SyncedNavigationApi`]
 * link:{libs}/react-utils/src/lib/guards/model/guard-navigation.model.ts[`GuardsNavigationState`, `GUARD_MODE`, `GUARD_CHECK_KEY`, flag constants, `GuardMode`]
 * link:{libs}/react-utils/src/lib/guards/services/guards-navigation-controller.ts[`GuardsNavigationStateController`] (`getMode`, `create*State`, `createGuardCheckState(state?, guardCheckKey?)`, `getGuardCheckPromise`)
 * link:{libs}/react-utils/src/lib/guards/services/guards-gatherer.ts[`GuardsGatherer`] (`gather`, `resolveRoute`, `activate`/`deactivate`, fake-navigation callback, `getNextGuardCheckKey`, URL normalisation)
