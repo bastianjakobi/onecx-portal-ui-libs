@@ -14,6 +14,7 @@ import { CurrentLocationTopic, type CurrentLocationTopicPayload } from '@onecx/i
 import { useTopic } from '@onecx/react-integration-interface'
 import { getLocation } from '@onecx/accelerator'
 import { createLogger } from '../utils/logger.utils'
+import { SyncedNavigationContext, type SyncedNavigationApi, type SyncedRouterEntrypoint } from './syncedNavigation'
 
 /**
  * React context carrying the current synced location payload.
@@ -94,7 +95,10 @@ type BrowserState = { action: NavigationType; location: Location; source: Locati
  * @param children - content to render inside the synced router.
  * @returns Router provider component.
  */
-export const SyncedRouterProvider: FC<{ children: ReactNode }> = ({ children }) => {
+export const SyncedRouterProvider: FC<{ children: ReactNode; entrypoint?: SyncedRouterEntrypoint }> = ({
+  children,
+  entrypoint,
+}) => {
   const [state, setState] = useState<BrowserState>(() => ({
     action: NavigationType.Pop,
     location: readBrowserLocation(),
@@ -210,14 +214,32 @@ export const SyncedRouterProvider: FC<{ children: ReactNode }> = ({ children }) 
       })
   }, [state, currentLocation$])
 
+  // Contract placeholder: the behaviour behind this API is implemented in the following commits.
+  const navigationApi = useMemo<SyncedNavigationApi>(
+    () => ({
+      entrypoint,
+      appBasePath: undefined,
+      registerNavigationGuard: () => () => undefined,
+      subscribeLocationChanges: () => () => undefined,
+      toDeploymentRelativeUrl: (absoluteUrl) => {
+        const shellUrl = toShellUrl(absoluteUrl)
+        return shellUrl === undefined ? undefined : `/${shellUrl}`
+      },
+      toAbsoluteUrl: (deploymentRelativeUrl) => `${getDeploymentPrefix()}${deploymentRelativeUrl.replace(/^\//, '')}`,
+    }),
+    [entrypoint]
+  )
+
   const pathname = state.location.pathname
   const syncedLocation = useMemo<CurrentLocationTopicPayload>(() => ({ url: pathname, isFirst: false }), [pathname])
 
   return (
-    <SyncedLocationContext.Provider value={syncedLocation}>
-      <Router location={state.location} navigationType={state.action} navigator={navigator}>
-        {children}
-      </Router>
-    </SyncedLocationContext.Provider>
+    <SyncedNavigationContext.Provider value={navigationApi}>
+      <SyncedLocationContext.Provider value={syncedLocation}>
+        <Router location={state.location} navigationType={state.action} navigator={navigator}>
+          {children}
+        </Router>
+      </SyncedLocationContext.Provider>
+    </SyncedNavigationContext.Provider>
   )
 }
